@@ -39,7 +39,9 @@ public class EasyShot : ModuleRules
 				"Engine",
 				"Slate",
 				"SlateCore",
-				// ... add private dependencies that you statically link with here ...	
+				"RHI",        // FReadSurfaceDataFlags / RCM_MinMax for render-target readback
+				"ImageCore",  // FImage / FImageCore::ResizeImage / DetectAlphaChannel for icon post-processing
+				// ... add private dependencies that you statically link with here ...
 			}
 			);
 		
