@@ -8,6 +8,7 @@ DEFINE_LOG_CATEGORY(LogEasyShot);
 #include "Engine/StaticMeshActor.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Materials/MaterialInterface.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -36,6 +37,24 @@ DEFINE_LOG_CATEGORY(LogEasyShot);
 
 namespace
 {
+	/** Mesh parts that are UI or gameplay helpers, not the model itself (selection ring, health bar, range circle...). */
+	bool IsIconHelperComponent(const UActorComponent* Comp)
+	{
+		static const TCHAR* Tokens[] = {
+			TEXT("select"), TEXT("icon"), TEXT("indicator"), TEXT("health"), TEXT("decal"), TEXT("range"),
+			TEXT("circle"), TEXT("shadow"), TEXT("blob"), TEXT("widget"), TEXT("fow"), TEXT("fog"),
+			TEXT("minimap"), TEXT("trigger"), TEXT("collision"), TEXT("capsule"), TEXT("arrow"), TEXT("billboard") };
+		const FString Name = Comp->GetName().ToLower();
+		for (const TCHAR* Token : Tokens)
+		{
+			if (Name.Contains(Token))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	FImageCore::EResizeImageFilter MapIconResizeFilter(EEasyShotIconResizeFilter Filter)
 	{
 		switch (Filter)
@@ -314,31 +333,80 @@ void AEasyShotCineCameraActor::SpawnCurrentTarget()
 				}
 			}
 
-			// CASE: ISM mode (Option B: extract mesh and spawn in new actor)
+			// CASE: ISM mode (Option B: extract the meshes and spawn them in a clean actor)
 			if (!bUseSkeletal)
 			{
-				UStaticMesh* ExtractedMesh = nullptr;
-				if (FProperty* ISMProp = ActorClass->FindPropertyByName(TEXT("ISMComponent")))
+				// Every visible mesh part of the unit, with its transform relative to the actor. Taking only the
+				// ISMComponent's mesh (as before, 04.10.2026) dropped multi-part units' other meshes (turret,
+				// barrel) and the mesh's own rotation in the blueprint (a transport stood upright).
+				struct FIconPart { UStaticMesh* Mesh; FTransform Transform; TArray<UMaterialInterface*> Materials; };
+				TArray<FIconPart> Parts;
+				// The blueprint's per-slot override materials (e.g. a resource-coloured ring) carry over to the part.
+				auto GetOverrides = [](const UStaticMeshComponent* Comp)
 				{
-					if (FObjectProperty* ObjProp = CastField<FObjectProperty>(ISMProp))
+					TArray<UMaterialInterface*> Out;
+					for (int32 Slot = 0; Slot < Comp->OverrideMaterials.Num(); ++Slot)
 					{
-						if (UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(ObjProp->GetObjectPropertyValue_InContainer(TempActor)))
+						Out.Add(Comp->OverrideMaterials[Slot]);
+					}
+					return Out;
+				};
+				const FTransform ActorXform = TempActor->GetActorTransform();
+				TArray<UStaticMeshComponent*> MeshComps;
+				TempActor->GetComponents<UStaticMeshComponent>(MeshComps, true);
+				for (UStaticMeshComponent* SMC : MeshComps)
+				{
+					if (!SMC || !SMC->GetStaticMesh() || !SMC->IsVisible() || IsIconHelperComponent(SMC))
+					{
+						continue;
+					}
+					UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(SMC);
+					if (ISM && ISM->GetInstanceCount() > 0)
+					{
+						for (int32 i = 0; i < ISM->GetInstanceCount(); ++i)
 						{
-							ExtractedMesh = ISM->GetStaticMesh();
+							FTransform InstanceWorld;
+							if (ISM->GetInstanceTransform(i, InstanceWorld, /*bWorldSpace=*/true))
+							{
+								Parts.Add({ SMC->GetStaticMesh(), InstanceWorld.GetRelativeTransform(ActorXform), GetOverrides(SMC) });
+							}
 						}
+					}
+					else
+					{
+						Parts.Add({ SMC->GetStaticMesh(), SMC->GetComponentTransform().GetRelativeTransform(ActorXform), GetOverrides(SMC) });
 					}
 				}
 
-				if (ExtractedMesh)
+				if (Parts.Num() > 0)
 				{
 					TempActor->Destroy(); // Remove complex actor
 
-					// Create a clean StaticMeshActor for the screenshot
+					// Create a clean actor for the screenshot: one static mesh component per part.
 					AStaticMeshActor* MeshActor = GetWorld()->SpawnActor<AStaticMeshActor>(AStaticMeshActor::StaticClass(), SpawnLocation, SpawnRotation, SpawnParams);
 					if (MeshActor)
 					{
-						MeshActor->GetStaticMeshComponent()->SetMobility(EComponentMobility::Movable);
-						MeshActor->GetStaticMeshComponent()->SetStaticMesh(ExtractedMesh);
+						UStaticMeshComponent* Root = MeshActor->GetStaticMeshComponent();
+						Root->SetMobility(EComponentMobility::Movable);
+						// The root only carries the actor transform; every part (the first one too) is a child.
+						Root->SetStaticMesh(nullptr);
+						for (const FIconPart& Part : Parts)
+						{
+							UStaticMeshComponent* PartComp = NewObject<UStaticMeshComponent>(MeshActor);
+							PartComp->SetMobility(EComponentMobility::Movable);
+							PartComp->SetStaticMesh(Part.Mesh);
+							for (int32 Slot = 0; Slot < Part.Materials.Num(); ++Slot)
+							{
+								if (Part.Materials[Slot])
+								{
+									PartComp->SetMaterial(Slot, Part.Materials[Slot]);
+								}
+							}
+							PartComp->SetupAttachment(Root);
+							PartComp->SetRelativeTransform(Part.Transform);
+							PartComp->RegisterComponent();
+							MeshActor->AddInstanceComponent(PartComp);
+						}
 						CurrentSpawnedActor = MeshActor;
 					}
 				}
